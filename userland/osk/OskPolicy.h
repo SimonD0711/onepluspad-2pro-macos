@@ -13,6 +13,11 @@ static inline bool erhai_osk_streq(const char *a, const char *b) {
     return a && b && strcmp(a, b) == 0;
 }
 
+// A chord that started before login, unlock, a session switch or wake must not follow the user to the desktop.
+static inline bool erhai_osk_screenshot(uint64_t first, uint64_t activeSince, bool console, bool loggedIn, bool locked) {
+    return first > activeSince && console && loggedIn && !locked;
+}
+
 // USB HID Usage Tables 1.4: Generic Desktop Page (0x01), Keyboard (0x06); Keyboard Page (0x07), "a" (0x04).
 #define ERHAI_OSK_HID_PAGE_GENERIC_DESKTOP 0x01u
 #define ERHAI_OSK_HID_USAGE_GD_MOUSE 0x02u

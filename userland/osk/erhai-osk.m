@@ -8,6 +8,7 @@
 //   - IOHIDDevice arrival/termination: external keyboards (PrimaryUsage 0x01/0x06) and ErhaiTouchKeyboard's
 //   - Universal Access's Assistive Control settings change, also posted when the user closes the keyboard
 //   - The screen locking and unlocking
+//   - ErhaiButtons' physical screenshot chord, on the active desktop only
 //
 // Diagnostics:
 //   erhai-osk --probe | --once | --stderr
@@ -21,6 +22,7 @@
 #include <IOKit/hid/IOHIDUsageTables.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <mach/mach_time.h>
 #include <os/log.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -95,6 +97,9 @@ static unsigned gExternalCount = 0;
 static enum ErhaiTouchKeyboard gTouchKeyboard = ERHAI_TOUCH_ABSENT;
 static uint64_t gTouchDevice = 0;  // registry ID of its HID device
 static bool gLocked = false;
+static io_iterator_t gButtonsMatch;
+static io_object_t gButtonsInterest;
+static uint64_t gDesktopSince;
 
 static void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void note(const char *fmt, ...) {
@@ -407,6 +412,87 @@ static void uaChangedCallback(CFNotificationCenterRef center, void *observer, CF
 #define SCREEN_LOCKED CFSTR("com.apple.screenIsLocked")
 #define SCREEN_UNLOCKED CFSTR("com.apple.screenIsUnlocked")
 
+// Match the first key's boot-relative timestamp in ErhaiButtons::nowMs, including across system sleep.
+static uint64_t uptimeMs(void) {
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    return (uint64_t)((__uint128_t)mach_absolute_time() * tb.numer / tb.denom / NSEC_PER_MSEC);
+}
+
+// Keyboard Shortcuts stores CaptureScreenToFile as AppleSymbolicHotKeys entry 28.
+// Never send a replacement shortcut supplied by preferences or post the old chord into an application.
+static bool screenshotShortcut(void) {
+    id prefs = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("AppleSymbolicHotKeys"), CFSTR("com.apple.symbolichotkeys")));
+    if (prefs && ![prefs isKindOfClass:NSDictionary.class]) return false;
+    NSDictionary *entry = prefs[@"28"];
+    if (entry) {
+        if (![entry isKindOfClass:NSDictionary.class] || ![entry[@"enabled"] isEqual:@YES]) return false;
+        NSDictionary *value = entry[@"value"];
+        if (![value isKindOfClass:NSDictionary.class]) return false;
+        NSArray *keys = value[@"parameters"];
+        if (![keys isKindOfClass:NSArray.class] || keys.count != 3 || ![keys[1] isEqual:@(kVK_ANSI_3)] ||
+            ![keys[2] isEqual:@(kCGEventFlagMaskCommand | kCGEventFlagMaskShift)]) return false;
+    }
+    CFArrayRef list = NULL;
+    if (CopySymbolicHotKeys(&list) != noErr) return false;
+    for (NSDictionary *hotKey in (NSArray *)CFBridgingRelease(list)) {
+        if ([hotKey[(__bridge NSString *)kHISymbolicHotKeyEnabled] boolValue] &&
+            [hotKey[(__bridge NSString *)kHISymbolicHotKeyCode] intValue] == kVK_ANSI_3 &&
+            [hotKey[(__bridge NSString *)kHISymbolicHotKeyModifiers] intValue] == (cmdKey | shiftKey)) return true;
+    }
+    return false;
+}
+
+static bool activeDesktop(uint64_t first) {
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    if (!erhai_osk_screenshot(first, gDesktopSince, [session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue],
+                              [session[(__bridge NSString *)kCGSessionLoginDoneKey] boolValue],
+                              gLocked || [session[@"CGSSessionScreenIsLocked"] boolValue])) return false;
+    for (NSScreen *screen in NSScreen.screens) {
+        CGDirectDisplayID d = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        if (CGDisplayIsBuiltin(d) && !CGDisplayIsAsleep(d)) return true;
+    }
+    return false;
+}
+
+static void buttonsInterest(void *ctx, io_service_t service, natural_t type, void *argument) {
+    (void)ctx;
+    (void)service;
+    if (type == kIOMessageServiceIsTerminated) {
+        if (gButtonsInterest) IOObjectRelease(gButtonsInterest);
+        gButtonsInterest = 0;
+        return;
+    }
+    // ErhaiButtons sends vendor message 1 once per chord. Its argument is the first key's uptime in ms.
+    if (type != iokit_vendor_specific_msg(1) || !gRunning || atLoginWindow() ||
+        !activeDesktop((uintptr_t)argument) || !screenshotShortcut()) return;
+    if (!CGPreflightPostEventAccess()) {
+        note("screenshot shortcut needs event posting permission");
+        return;
+    }
+    CGEventRef down = CGEventCreateKeyboardEvent(NULL, kVK_ANSI_3, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(NULL, kVK_ANSI_3, false);
+    if (down && up) {
+        CGEventSetFlags(down, kCGEventFlagMaskCommand | kCGEventFlagMaskShift);
+        CGEventSetFlags(up, kCGEventFlagMaskCommand | kCGEventFlagMaskShift);
+        CGEventPost(kCGSessionEventTap, down);
+        CGEventPost(kCGSessionEventTap, up);
+    }
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+}
+
+static void buttonsMatched(void *ctx, io_iterator_t it) {
+    (void)ctx;
+    for (io_service_t s; (s = IOIteratorNext(it));) {
+        if (!gButtonsInterest) {
+            kern_return_t kr = IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, buttonsInterest, NULL, &gButtonsInterest);
+            if (kr != KERN_SUCCESS) note("ErhaiButtons interest failed (%#x)", kr);
+        }
+        IOObjectRelease(s);
+    }
+}
+
 static void lockCallback(CFNotificationCenterRef center, void *observer, CFNotificationName name, const void *object,
                          CFDictionaryRef userInfo) {
     (void)center;
@@ -414,6 +500,7 @@ static void lockCallback(CFNotificationCenterRef center, void *observer, CFNotif
     (void)object;
     (void)userInfo;
     gLocked = CFEqual(name, SCREEN_LOCKED);
+    gDesktopSince = uptimeMs();
     reconcile(gLocked ? "locked" : "unlocked");
 }
 
@@ -620,6 +707,22 @@ int main(int argc, char **argv) {
                                         NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         readLocked();
 
+        if (!atLoginWindow()) {
+            gDesktopSince = uptimeMs();
+            NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+            for (NSString *name in @[NSWorkspaceSessionDidBecomeActiveNotification, NSWorkspaceSessionDidResignActiveNotification,
+                                    NSWorkspaceScreensDidWakeNotification, NSWorkspaceScreensDidSleepNotification,
+                                    NSWorkspaceWillSleepNotification, NSWorkspaceDidWakeNotification]) {
+                [workspace addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *event) {
+                    (void)event;
+                    gDesktopSince = uptimeMs();
+                }];
+            }
+            kern_return_t kr = IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification, IOServiceMatching("ErhaiButtons"),
+                                                                buttonsMatched, NULL, &gButtonsMatch);
+            if (kr == KERN_SUCCESS) buttonsMatched(NULL, gButtonsMatch);
+            else note("ErhaiButtons matching failed (%#x)", kr);
+        }
         gRunning = true;
         note("started (session=%s cover=%s ext=%u touch-keyboard=%d locked=%d system-keyboard=%d)",
              atLoginWindow() ? "loginwindow" : "aqua", !gCoverKnown ? "unknown" : gCoverInUse ? "in-use" : "away", gExternalCount, gTouchKeyboard == ERHAI_TOUCH_THERE, gLocked, gUa.isEnabled());
