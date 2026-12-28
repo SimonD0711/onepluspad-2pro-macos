@@ -8,6 +8,7 @@
 #include "Buttons.h"
 #include "HidReports.h"
 #include "PowerKey.h"
+#include "ScreenshotChord.h"
 #include <cstdio>
 #include <map>
 #include <vector>
@@ -336,6 +337,116 @@ static void testPowerKey()
   }
 }
 
+struct ChordRun {
+  Debounce d;
+  PowerKey k;
+  ScreenshotChord chord;
+  bool panelOn = true, policyThere = true, again = false;
+  unsigned shots = 0, asks = 0;
+  uint8_t sent = 0;
+  std::vector<std::pair<uint64_t, uint8_t>> reports;
+
+  void sample(uint8_t raw, uint64_t t, bool valid = true)
+  {
+    const auto action = chord.update(d.update(valid, raw, t), t, panelOn && !k.reported(), valid && !(raw & ScreenshotChord::pair));
+    if (action.fire) {
+      ++shots;
+      k.reset();
+    }
+    again = action.tap;
+    const bool power = action.down & kKeyPower;
+    uint32_t held = 0;
+    if (k.update(power, k.starts(power) && policyThere, t, &held) == PowerStep::ask) ++asks;
+    const uint8_t report = k.report(action.down, kKeysAll);
+    if (report != sent) reports.push_back({t, report});
+    sent = report;
+  }
+};
+
+static void testScreenshot()
+{
+  const uint8_t near = decodeKeys(0x40, 1), far = decodeKeys(0, 0), power = kKeyPower, pair = near | power;
+  for (uint8_t first : {near, power}) {
+    for (unsigned gap : {0, 60, 140, 150, 160, 260}) {
+      for (uint8_t last : {near, power}) {
+        ChordRun r;
+        for (uint64_t t = 0; t < 900; t += kPollMs)
+          r.sample(t < 100 ? 0 : t < 100 + gap ? first : t < 500 ? pair : t < 700 ? last : 0, t);
+        if (gap <= 150) {
+          CHECK(r.shots == 1 && !r.asks && r.reports.empty());
+        } else {
+          CHECK(!r.shots && r.asks == 1);
+          CHECK(r.reports.size() == 2 && r.reports.front().second == near && r.reports.back().second == 0);
+        }
+      }
+    }
+  }
+  for (uint8_t first : {near, power}) {
+    for (unsigned gap : {149, 150, 151}) {
+      ScreenshotChord c;
+      CHECK(!c.update(first, 500, true, false).fire);
+      CHECK(c.update(pair, 500 + gap, true, false).fire == (gap <= 150));
+    }
+  }
+  ChordRun tap;
+  for (uint64_t t = 0; t <= 240; t += kPollMs) tap.sample(t >= 100 && t < 200 ? near : 0, t);
+  CHECK(tap.sent == near && tap.again && nextSampleMs(tap.d.busy(), tap.again, true) == kPollMs);
+  tap.sample(0, 250);
+  CHECK(!tap.sent && !tap.again && tap.reports.size() == 2);
+  ChordRun held;
+  for (uint64_t t = 0; t < 900; t += kPollMs) held.sample(t >= 100 && t < 700 ? near : 0, t);
+  CHECK(held.reports.size() == 2 && held.reports.front().first == 290 && held.reports.back().first == 740);
+  for (uint8_t other : {far, uint8_t(far | near)}) {
+    ChordRun r;
+    for (uint64_t t = 0; t < 600; t += kPollMs)
+      r.sample(t < 100 ? 0 : t < 300 ? uint8_t(other | power) : t < 400 ? pair : 0, t);
+    CHECK(!r.shots && r.asks == 1 && !r.reports.empty() && r.reports.front().second == other);
+  }
+  ChordRun r;
+  auto hold = [&, t = uint64_t(0)](uint8_t raw) mutable {
+    for (uint64_t end = t + 200; t < end; t += kPollMs) r.sample(raw, t);
+  };
+  hold(0); hold(pair); hold(near); hold(pair); hold(kKeysAll); hold(power); hold(0);
+  CHECK(r.shots == 1 && !r.asks && r.reports.size() == 2 && r.reports.front().second == far && !r.sent);
+  hold(pair); hold(0);
+  CHECK(r.shots == 2 && !r.asks);
+  r.panelOn = false;
+  hold(pair); hold(0);
+  CHECK(r.shots == 2 && r.asks == 1 && !r.sent);
+  r.panelOn = true;
+  r.policyThere = false;
+  hold(power); hold(pair); hold(0);
+  CHECK(r.shots == 2 && r.asks == 1 && !r.sent);
+  r.d = Debounce();
+  r.k.reset();
+  r.chord = ScreenshotChord();
+  hold(pair); hold(0);
+  CHECK(r.shots == 2 && !r.sent);
+
+  ChordRun fault, handoff, opposite, passed, longPower, waking;
+  passed.policyThere = false;
+  for (uint64_t t = 0; t < 2000; t += kPollMs) {
+    fault.sample(t >= 100 && t < 400 ? pair : 0, t, t < 200 || t > 240);
+    handoff.sample(t < 100 ? 0 : t < 400 ? near : t < 460 ? power : t < 600 ? pair : 0, t);
+    opposite.sample(t < 100 ? 0 : t < 160 ? near : t < 320 ? far : 0, t);
+    passed.sample(t < 100 ? 0 : t < 160 ? power : t < 320 ? pair : 0, t);
+    longPower.sample(t >= 100 && t < 1800 ? power : 0, t);
+    if (t == 180) {
+      waking.d = Debounce();
+      waking.chord = ScreenshotChord();
+      waking.k.reset();
+    }
+    waking.sample(t < 100 ? 0 : t < 180 ? near : t < 400 ? pair : 0, t);
+  }
+  CHECK(fault.shots == 1 && !fault.asks && fault.reports.empty());
+  CHECK(handoff.shots == 1 && !handoff.asks && !handoff.sent);
+  CHECK(!opposite.shots && opposite.reports.size() == 3 && opposite.reports[0].second == near &&
+        opposite.reports[1].second == far && opposite.reports[2].second == 0);
+  CHECK(!passed.shots && !passed.asks && !passed.sent && !passed.reports.empty() && passed.reports.front().second == power);
+  CHECK(!longPower.shots && !longPower.asks && longPower.k.longPresses() == 1 && !longPower.sent);
+  CHECK(!waking.shots && !waking.asks && waking.reports.empty());
+}
+
 // A HID 1.11 short-item walk of the buttons descriptor: the input bits in order with their (page, usage).
 static void testDescriptor()
 {
@@ -389,6 +500,7 @@ int main()
   testDebounce();
   testWaits();
   testPowerKey();
+  testScreenshot();
   testDescriptor();
   if (failures) {
     std::printf("buttons_host: %d failure(s)\n", failures);
