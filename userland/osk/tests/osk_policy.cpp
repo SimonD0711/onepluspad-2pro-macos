@@ -148,6 +148,12 @@ static void testSystemKeyboard() {
 }
 
 int main() {
+    for (unsigned bits = 0; bits < 8; ++bits) {
+        const bool console = bits & 1, loggedIn = bits & 2, locked = bits & 4;
+        assert(!erhai_osk_screenshot(99, 100, console, loggedIn, locked));
+        assert(!erhai_osk_screenshot(100, 100, console, loggedIn, locked));
+        assert(erhai_osk_screenshot(101, 100, console, loggedIn, locked) == (bits == 3));
+    }
     testDeviceClassification();
     testLetters();
     testRules();
