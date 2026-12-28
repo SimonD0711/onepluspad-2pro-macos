@@ -11,6 +11,8 @@
 // (which wakes on the power key) and reads the keys afresh on wake.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <Sm8750DisplayFollow.h>
+#include "ScreenshotChord.h"
 #include <IOKit/IOLib.h>
 #include <LogLine.h>
 #include <IOKit/IODeviceMemory.h>
@@ -206,6 +208,8 @@ class ErhaiButtons : public IOService {
   PowerKey fPower;
   IOService *fPolicy = nullptr;   // Sm8750Policy, looked up at each power key press until found, then kept
   uint32_t fPolicyTaken = 0, fPolicyPassed = 0;
+  ScreenshotChord fChord;
+  sm8750display::Follow fDisplay;
   // system sleep: the thread parks between kOff and kOn
   IOLock *fLock = nullptr;
   bool fRunning = false, fSleepWanted = false, fParked = false, fWentOff = false;
@@ -451,6 +455,7 @@ void ErhaiButtons::keyThread(void *self, wait_result_t)
 {
   ErhaiButtons *input = static_cast<ErhaiButtons *>(self);
   uint64_t nextDescribe = 15000;
+  if (!input->fDisplay.start(nullptr, nullptr)) note("no panel power notifications, screenshot chord unavailable");
   sm8750irq::WakeStats wakes = sm8750irq::wakeStats(sm8750irq::wakeLogMs());
   input->fInterrupt = input->arm();
   for (;;) {
@@ -458,6 +463,7 @@ void ErhaiButtons::keyThread(void *self, wait_result_t)
     if (input->park()) {   // woken from a system sleep: the keys read afresh, as at start
       input->fFilter = Debounce();
       input->fPower.reset();
+      input->fChord = ScreenshotChord();
       input->fInterrupt = input->arm();
       note("wake %u: the keys are read afresh (a key down now is reported only after it has been up once)", input->fSleeps);
     }
@@ -502,7 +508,8 @@ bool ErhaiButtons::sample()
   } else if (++fReadErrors <= 5 || fReadErrors % 1000 == 0) {
     note("read error %u: %s %s (status %08x); counted as all keys up", fReadErrors, which, resultName(result), status);
   }
-  const uint8_t down = fFilter.update(valid, valid ? decodeKeys(pon, gpio) : 0, nowMs());
+  const uint64_t sampleMs = nowMs();
+  uint8_t down = fFilter.update(valid, valid ? decodeKeys(pon, gpio) : 0, sampleMs);
   if (const uint8_t changed = down ^ fDown) {
     fDown = down;
     for (uint8_t bit = 1; bit & kKeysAll; bit = uint8_t(bit << 1)) {
@@ -512,6 +519,14 @@ bool ErhaiButtons::sample()
         note("key %s %s (PON [10] %02x, GPIO6 [10] %02x)", keyName(bit), down & bit ? "down" : "up", fPon, fGpio);
     }
   }
+  const bool released = valid && !(fFilter.candidate & ScreenshotChord::pair);
+  const auto chord = fChord.update(down, sampleMs, fDisplay.state() == sm8750display::kOn && !fPower.reported(), released);
+  if (chord.fire) {
+    fPower.reset();
+    // ErhaiButtons vendor message 1 carries the first press's uptime in ms (IOService.h, argSize zero).
+    messageClients(iokit_vendor_specific_msg(1), reinterpret_cast<void *>(uintptr_t(fChord.since)));
+  }
+  down = chord.down;
   // The power key (PowerKey.h): with Sm8750Policy there at the press it is held back; a short press is Sm8750Policy's to take.
   const bool power = down & kKeyPower;
   const bool hold = fPower.starts(power) && policy();
@@ -524,6 +539,8 @@ bool ErhaiButtons::sample()
   else if (fPower.longPresses() != longs)
     note("power key: held %u ms: a long press, macOS's (HID Power usage down now, up at the release)", kLongPressMs);
   if (report != fSent) send(report);
+  // A tap released inside the window was held back. Give its key-up the next normal sample.
+  if (chord.tap) return false;
   return valid && report == fSent;
 }
 
